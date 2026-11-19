@@ -1,0 +1,12 @@
+Week 11 Lab
+
+Link:
+https://abdallah-tah.github.io/cos452-abdallah/week11/
+
+I passed the cube position to the fragment shader and added specular light.
+
+I moved the point light to the right, to (3.0, 1.0, 1.8).
+The light stays still as the cube turns.
+The light gets weaker when the surface is goes away.
+
+I used shininess 24.0 for a wider bright spot than 32.0.
