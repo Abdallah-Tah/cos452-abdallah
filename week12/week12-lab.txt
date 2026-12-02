@@ -1,0 +1,10 @@
+Week 12 Lab
+
+Link:
+https://abdallah-tah.github.io/cos452-abdallah/week12/
+
+When I used delta time, the cube kept the same speed even when the frame rate changed.
+When I held an arrow key, the cube kept turning until I let go.
+When I clicked and dragged, I could turn the cube in different directions.
+When I pressed Space, the spin stopped. I could still turn the cube with the arrow keys or by dragging. 
+When I pressed Space again, the spin started again.
