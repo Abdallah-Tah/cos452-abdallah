@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Week 13 Starter -- Blending & Transparency</title>
+  <style>
+    html, body { height: 100%; margin: 0; }
+    canvas { width: 100%; height: 100%; display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="gl-canvas"></canvas>
+  <script>
+    const canvas = document.getElementById("gl-canvas");
+    const gl = canvas.getContext("webgl2");
+    if (!gl) {
+      throw new Error("WebGL2 is not available on this device/browser.");
+    }
+
+    const vertexSource = `#version 300 es
+      in vec2 a_position;
+      uniform vec2 u_offset;
+      uniform float u_scale;
+      void main() { gl_Position = vec4(a_position * u_scale + u_offset, 0.0, 1.0); }`;
+
+    const fragmentSource = `#version 300 es
+      precision mediump float;
+      uniform vec3 u_color;
+      uniform float u_alpha;
+      out vec4 outColor;
+      void main() { outColor = vec4(u_color, u_alpha); }`;
+
+    function createShader(gl, type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error("Shader failed to compile: " + gl.getShaderInfoLog(shader));
+      }
+      return shader;
+    }
+    function createProgram(gl, vsSource, fsSource) {
+      const program = gl.createProgram();
+      gl.attachShader(program, createShader(gl, gl.VERTEX_SHADER, vsSource));
+      gl.attachShader(program, createShader(gl, gl.FRAGMENT_SHADER, fsSource));
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error("Program failed to link: " + gl.getProgramInfoLog(program));
+      }
+      return program;
+    }
+
+    const program = createProgram(gl, vertexSource, fragmentSource);
+
+    const quad = new Float32Array([
+      -0.32,-0.32,  0.32,-0.32,  0.32,0.32,
+      -0.32,-0.32,  0.32,0.32,  -0.32,0.32,
+    ]);
+    const buffer = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
+    const aPosition = gl.getAttribLocation(program, "a_position");
+    gl.enableVertexAttribArray(aPosition);
+    gl.vertexAttribPointer(aPosition, 2, gl.FLOAT, false, 0, 0);
+    const uOffset = gl.getUniformLocation(program, "u_offset");
+    const uScale = gl.getUniformLocation(program, "u_scale");
+    const uColor = gl.getUniformLocation(program, "u_color");
+    const uAlpha = gl.getUniformLocation(program, "u_alpha");
+
+    // When I lowered alpha to 0.35, the squares looked more see-through.
+    // When I drew red after green, I saw more red where they overlapped.
+    const quads = [
+      { off: [ 0.18, 0.12], color: [0.30, 0.85, 0.40] },
+      { off: [-0.18, 0.12], color: [0.95, 0.30, 0.30] },
+      { off: [ 0.00,-0.20], color: [0.35, 0.55, 0.95] },
+    ];
+
+    // When I turned on blending, the colors mixed where the squares overlapped.
+    // When I used additive blending (gl.ONE, gl.ONE), the colors added up. The overlap looked almost white. Changing the draw order gave the same color.
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+    // ---- Column-major mat4 helpers ----
+    function translation(tx,ty,tz){ return new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,tx,ty,tz,1]); }
+    function rotationX(a){ const c=Math.cos(a),s=Math.sin(a); return new Float32Array([1,0,0,0,0,c,s,0,0,-s,c,0,0,0,0,1]); }
+    function rotationY(a){ const c=Math.cos(a),s=Math.sin(a); return new Float32Array([c,0,-s,0,0,1,0,0,s,0,c,0,0,0,0,1]); }
+    function perspective(fovy,aspect,near,far){ const f=1/Math.tan(fovy/2),nf=1/(near-far); return new Float32Array([f/aspect,0,0,0,0,f,0,0,0,0,(far+near)*nf,-1,0,0,2*far*near*nf,0]); }
+    function multiply(a,b){ const o=new Float32Array(16); for(let c=0;c<4;c++)for(let r=0;r<4;r++){let s=0;for(let k=0;k<4;k++)s+=a[k*4+r]*b[c*4+k];o[c*4+r]=s;} return o; }
+
+    function makeCube() {
+      const p = [
+        [-0.5,-0.5,-0.5],[0.5,-0.5,-0.5],[0.5,0.5,-0.5],[-0.5,0.5,-0.5],
+        [-0.5,-0.5, 0.5],[0.5,-0.5, 0.5],[0.5,0.5, 0.5],[-0.5,0.5, 0.5],
+      ];
+      const faces = [
+        { idx:[4,5,6,7], n:[0,0,1],  c:[0.90,0.35,0.30] },
+        { idx:[1,0,3,2], n:[0,0,-1], c:[0.30,0.65,0.45] },
+        { idx:[5,1,2,6], n:[1,0,0],  c:[0.30,0.50,0.85] },
+        { idx:[0,4,7,3], n:[-1,0,0], c:[0.95,0.80,0.30] },
+        { idx:[7,6,2,3], n:[0,1,0],  c:[0.65,0.40,0.75] },
+        { idx:[0,1,5,4], n:[0,-1,0], c:[0.35,0.75,0.80] },
+      ];
+      const out = [];
+      for (const f of faces) {
+        const [a,b,c,d] = f.idx;
+        for (const i of [a,b,c,a,c,d]) out.push(...p[i], ...f.n, ...f.c);
+      }
+      return new Float32Array(out);
+    }
+
+    const cubeVertexSource = `#version 300 es
+      in vec3 a_position;
+      in vec3 a_color;
+      uniform mat4 u_mvp;
+      out vec3 v_color;
+      void main() {
+        gl_Position = u_mvp * vec4(a_position, 1.0);
+        v_color = a_color;
+      }`;
+
+    const cubeFragmentSource = `#version 300 es
+      precision mediump float;
+      in vec3 v_color;
+      out vec4 outColor;
+      void main() {
+        outColor = vec4(v_color, 0.35);
+      }`;
+
+    const cubeProgram = createProgram(gl, cubeVertexSource, cubeFragmentSource);
+    const cubeMvp = gl.getUniformLocation(cubeProgram, "u_mvp");
+    const cubeData = makeCube();
+    const cubeVao = gl.createVertexArray();
+    const cubeBuffer = gl.createBuffer();
+
+    gl.bindVertexArray(cubeVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, cubeBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, cubeData, gl.STATIC_DRAW);
+
+    const cubePosition = gl.getAttribLocation(cubeProgram, "a_position");
+    gl.enableVertexAttribArray(cubePosition);
+    gl.vertexAttribPointer(cubePosition, 3, gl.FLOAT, false, 36, 0);
+
+    const cubeColor = gl.getAttribLocation(cubeProgram, "a_color");
+    gl.enableVertexAttribArray(cubeColor);
+    gl.vertexAttribPointer(cubeColor, 3, gl.FLOAT, false, 36, 24);
+    gl.bindVertexArray(null);
+
+    let cubeAngle = 0.6;
+
+    function render() {
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+      const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+      }
+      gl.viewport(0, 0, w, h);
+
+      gl.enable(gl.DEPTH_TEST);
+      gl.clearColor(0.07, 0.08, 0.10, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+      gl.useProgram(program);
+      gl.disable(gl.BLEND);
+      gl.uniform2f(uOffset, 0.13, 0.0);
+      gl.uniform1f(uScale, 0.18);
+      gl.uniform3f(uColor, 0.85, 0.85, 0.85);
+      gl.uniform1f(uAlpha, 1.0);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      gl.enable(gl.BLEND);
+      // When I turned depth writing on, front faces drawn first could hide the back faces.
+      // When I turned depth writing off, I could see the back faces through the front.
+      gl.depthMask(false);
+      gl.uniform1f(uScale, 1.0);
+      for (const q of quads) {
+        gl.uniform2f(uOffset, q.off[0], q.off[1]);
+        gl.uniform3f(uColor, q.color[0], q.color[1], q.color[2]);
+        gl.uniform1f(uAlpha, 0.35);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+
+      const model = multiply(rotationY(cubeAngle), rotationX(0.4));
+      const view = translation(0, 0, -3);
+      const projection = perspective(Math.PI / 4, w / h, 0.1, 100);
+      const mvp = multiply(multiply(projection, view), model);
+
+      gl.useProgram(cubeProgram);
+      gl.uniformMatrix4fv(cubeMvp, false, mvp);
+      gl.bindVertexArray(cubeVao);
+      gl.drawArrays(gl.TRIANGLES, 0, cubeData.length / 9);
+      gl.bindVertexArray(null);
+      gl.depthMask(true);
+    }
+
+    let lastFrame = null;
+    function frame(t) {
+      const dt = lastFrame === null ? 0 : (t - lastFrame) / 1000;
+      lastFrame = t;
+      cubeAngle += 0.7 * dt;
+      render();
+      requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>

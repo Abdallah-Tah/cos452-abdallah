@@ -1,0 +1,11 @@
+Week 13 Lab
+
+Link:
+https://abdallah-tah.github.io/cos452-abdallah/week13/
+
+When I turned on blending, the colors mixed where the squares overlapped.
+When I lowered alpha to 0.35, the squares looked more see through.
+When I drew red after green, I saw more red where they overlapped.
+When I turned depth writing on, front faces drawn first could hide the back faces.
+When I turned depth writing off, I could see the back faces through the front.
+When I used additive blending (gl.ONE, gl.ONE), the colors added up. The overlap looked almost white. Changing the draw order gave the same color.
