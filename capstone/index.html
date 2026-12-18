@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A Small Solar System</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #080d1a; color: #ecf0fa; font: 16px system-ui, sans-serif; }
+    main { max-width: 72rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+    h1 { margin: 0 0 1rem; }
+    canvas { display: block; width: 100%; height: clamp(20rem, 65vh, 44rem); touch-action: none;
+      background: #090f20; border: 1px solid #34425f; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    canvas:focus-visible, button:focus-visible { outline: 3px solid #9dcfff; outline-offset: 3px; }
+    .controls { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1rem; }
+    button { font: inherit; padding: .5rem .8rem; color: inherit; background: #1e304e;
+      border: 1px solid #6583a7; border-radius: .35rem; cursor: pointer; }
+    #help { color: #c3cee3; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>A Small Solar System</h1>
+    <canvas tabindex="0" aria-label="Interactive solar system" aria-describedby="help"></canvas>
+    <p id="error" role="alert" hidden></p>
+    <div class="controls">
+      <button id="pause" type="button">Pause orbits</button>
+      <button id="closer" type="button">Zoom in</button>
+      <button id="farther" type="button">Zoom out</button>
+      <button id="reset" type="button">Reset view</button>
+    </div>
+    <p id="help">Drag the scene or use the arrow keys to look around. Scroll or use the zoom buttons. Press Space on the scene to pause.</p>
+  </main>
+  <script>
+    // I use the model, view and projection matrices to place the objects.
+    const vertexSource = `#version 300 es
+      layout(location = 0) in vec3 a_position;
+      layout(location = 1) in vec2 a_uv;
+      uniform mat4 u_model;
+      uniform mat4 u_viewProjection;
+      uniform float u_size;
+      out vec3 v_position;
+      out vec3 v_normal;
+      out vec2 v_uv;
+
+      void main() {
+        vec4 position = u_model * vec4(a_position * u_size, 1.0);
+        v_position = position.xyz;
+        v_normal = mat3(u_model) * a_position;
+        v_uv = a_uv;
+        gl_Position = u_viewProjection * position;
+      }`;
+
+    // I use the dot product from Week 10 to light the side facing the sun.
+    // I also use specular lighting from Week 11 for the small highlight.
+    const fragmentSource = `#version 300 es
+      precision highp float;
+      in vec3 v_position;
+      in vec3 v_normal;
+      in vec2 v_uv;
+      uniform sampler2D u_map;
+      uniform vec3 u_eye;
+      uniform vec3 u_color;
+      uniform bool u_lit;
+      out vec4 outColor;
+
+      void main() {
+        if (!u_lit) {
+          outColor = vec4(u_color, 1.0);
+          return;
+        }
+
+        vec3 baseColor = texture(u_map, v_uv).rgb;
+        vec3 normal = normalize(v_normal);
+        vec3 light = normalize(-v_position);
+        vec3 view = normalize(u_eye - v_position);
+        float diffuse = max(dot(normal, light), 0.0);
+        float shine = 0.0;
+        if (diffuse > 0.0) {
+          shine = pow(max(dot(reflect(-light, normal), view), 0.0), 32.0) * 0.24;
+        }
+        outColor = vec4(baseColor * (0.23 + 0.77 * diffuse) + vec3(shine), 1.0);
+      }`;
+
+    function compileShader(gl, type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(shader));
+      }
+      return shader;
+    }
+
+    function createProgram(gl) {
+      const program = gl.createProgram();
+      const vertex = compileShader(gl, gl.VERTEX_SHADER, vertexSource);
+      const fragment = compileShader(gl, gl.FRAGMENT_SHADER, fragmentSource);
+      gl.attachShader(program, vertex);
+      gl.attachShader(program, fragment);
+      gl.linkProgram(program);
+      gl.deleteShader(vertex);
+      gl.deleteShader(fragment);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program));
+      }
+      return program;
+    }
+
+    // Like Week 12, I use column-major matrices for the model and camera.
+    function multiply(a, b) {
+      const result = new Float32Array(16);
+      for (let column = 0; column < 4; column++) {
+        for (let row = 0; row < 4; row++) {
+          for (let k = 0; k < 4; k++) {
+            result[column * 4 + row] += a[k * 4 + row] * b[column * 4 + k];
+          }
+        }
+      }
+      return result;
+    }
+
+    function perspective(aspect) {
+      const near = 0.1;
+      const far = 60;
+      const f = 1 / Math.tan(Math.PI / 8);
+      return new Float32Array([
+        f / aspect, 0, 0, 0,
+        0, f, 0, 0,
+        0, 0, (far + near) / (near - far), -1,
+        0, 0, 2 * near * far / (near - far), 0,
+      ]);
+    }
+
+    // I use the model matrix to move and rotate each planet.
+    function modelMatrix(x, z, spin) {
+      const c = Math.cos(spin);
+      const s = Math.sin(spin);
+      return new Float32Array([
+        c, 0, -s, 0,
+        0, 1, 0, 0,
+        s, 0, c, 0,
+        x, 0, z, 1,
+      ]);
+    }
+
+    // I use a view matrix to look at the planets from different angles.
+    function cameraMatrix(yaw, pitch, distance) {
+      const sy = Math.sin(yaw);
+      const cy = Math.cos(yaw);
+      const sp = Math.sin(pitch);
+      const cp = Math.cos(pitch);
+      return {
+        eye: [distance * sy * cp, distance * sp, distance * cy * cp],
+        view: new Float32Array([
+          cy, -sy * sp, sy * cp, 0,
+          0, cp, sp, 0,
+          -sy, -cy * sp, cy * cp, 0,
+          0, 0, -distance, 1,
+        ]),
+      };
+    }
+
+    const fullTurn = 2 * Math.PI;
+
+    // I used triangles in Week 8 to make a cube. Here I use them to make a sphere.
+    function createSphere() {
+      const columns = 48;
+      const rows = 24;
+      const vertices = [];
+      const indices = [];
+      for (let row = 0; row <= rows; row++) {
+        const v = row / rows;
+        const latitude = Math.PI * v;
+        for (let column = 0; column <= columns; column++) {
+          const u = column / columns;
+          const longitude = fullTurn * u;
+          vertices.push(
+            Math.sin(latitude) * Math.cos(longitude),
+            Math.cos(latitude),
+            Math.sin(latitude) * Math.sin(longitude),
+            u, v,
+          );
+          if (row < rows && column < columns) {
+            const a = row * (columns + 1) + column;
+            const b = a + columns + 1;
+            if (row > 0) indices.push(a, b, a + 1);
+            if (row < rows - 1) indices.push(a + 1, b, b + 1);
+          }
+        }
+      }
+      return { vertices, indices };
+    }
+
+    function createOrbit() {
+      const vertices = [];
+      for (let i = 0; i < 128; i++) {
+        const angle = i * fullTurn / 128;
+        vertices.push(Math.cos(angle), 0, Math.sin(angle), 0, 0);
+      }
+      return { vertices };
+    }
+
+    function uploadMesh(gl, { vertices, indices }) {
+      const vao = gl.createVertexArray();
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(vertices), gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
+      gl.enableVertexAttribArray(1);
+      gl.vertexAttribPointer(1, 2, gl.FLOAT, false, 20, 12);
+
+      if (indices) {
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(indices), gl.STATIC_DRAW);
+      }
+      gl.bindVertexArray(null);
+      return { vao, count: indices ? indices.length : vertices.length / 5 };
+    }
+
+    // I use UVs from Week 9 to put a different texture on each planet.
+    function createTexture(gl, world) {
+      const width = 256;
+      const height = 128;
+      const pixels = new Uint8Array(width * height * 4);
+      for (let y = 0; y < height; y++) {
+        const v = (y + 0.5) / height;
+        const pole = Math.abs(v - 0.5) * 2;
+        for (let x = 0; x < width; x++) {
+          const u = fullTurn * (x + 0.5) / width;
+          const wave = Math.sin(3 * u + Math.cos(v * 11)) + Math.sin(7 * u - v * 19) * 0.45;
+          const grain = Math.sin(31 * u + y * 2.7) * Math.sin(14 * u - y * 5.1);
+          const mask = world.banded
+            ? 0.5 + 0.42 * Math.sin(v * 55 + wave * 0.8)
+            : Math.max(pole ** 9, Math.min(1, Math.max(0, (wave + 0.16) * 1.3)));
+          const offset = (y * width + x) * 4;
+          for (let channel = 0; channel < 3; channel++) {
+            const color = world.dark[channel] * (1 - mask) + world.light[channel] * mask;
+            pixels[offset + channel] = Math.min(255, Math.max(0, color + 8 * grain));
+          }
+          pixels[offset + 3] = 255;
+        }
+      }
+
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      return texture;
+    }
+
+    const initialView = { yaw: 0.38, pitch: 0.62, distance: 16 };
+    const clamp = (value, min, max) => Math.max(min, Math.min(max, value));
+
+    // I use the arrow keys and mouse dragging like I did in Week 12.
+    function setupControls(canvas, state) {
+      const pause = document.querySelector("#pause");
+      const held = new Set();
+      const arrows = ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"];
+
+      // When I pause the planets, I can still move the camera.
+      function togglePause() {
+        state.paused = !state.paused;
+        pause.textContent = state.paused ? "Resume orbits" : "Pause orbits";
+        pause.setAttribute("aria-pressed", String(state.paused));
+      }
+
+      function zoom(factor) {
+        state.distance = clamp(state.distance * factor, 7, 28);
+      }
+
+      function rotate(yaw, pitch) {
+        state.yaw += yaw;
+        state.pitch = clamp(state.pitch + pitch, -1.35, 1.35);
+      }
+
+      pause.setAttribute("aria-pressed", "false");
+      pause.addEventListener("click", togglePause);
+      document.querySelector("#closer").addEventListener("click", () => zoom(0.85));
+      document.querySelector("#farther").addEventListener("click", () => zoom(1.18));
+      document.querySelector("#reset").addEventListener("click", () => Object.assign(state, initialView));
+
+      canvas.addEventListener("keydown", (event) => {
+        if (event.code === "Space") {
+          event.preventDefault();
+          if (!event.repeat) togglePause();
+        } else if (arrows.includes(event.key)) {
+          event.preventDefault();
+          held.add(event.key);
+        }
+      });
+      canvas.addEventListener("keyup", (event) => held.delete(event.key));
+      canvas.addEventListener("blur", () => held.clear());
+      window.addEventListener("blur", () => held.clear());
+
+      let drag = null;
+      canvas.addEventListener("pointerdown", (event) => {
+        if (drag || event.button !== 0) return;
+        canvas.focus({ preventScroll: true });
+        drag = { id: event.pointerId, x: event.clientX, y: event.clientY };
+        canvas.setPointerCapture(event.pointerId);
+      });
+      canvas.addEventListener("pointermove", (event) => {
+        if (drag?.id !== event.pointerId) return;
+        rotate((drag.x - event.clientX) * 0.007, (event.clientY - drag.y) * 0.007);
+        drag.x = event.clientX;
+        drag.y = event.clientY;
+      });
+      canvas.addEventListener("lostpointercapture", (event) => {
+        if (drag?.id === event.pointerId) drag = null;
+      });
+      canvas.addEventListener("wheel", (event) => {
+        event.preventDefault();
+        const units = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1;
+        zoom(Math.exp(clamp(event.deltaY * units * 0.001, -0.6, 0.6)));
+      }, { passive: false });
+
+      return (dt) => {
+        const yaw = Number(held.has("ArrowRight")) - Number(held.has("ArrowLeft"));
+        const pitch = Number(held.has("ArrowUp")) - Number(held.has("ArrowDown"));
+        rotate(yaw * dt * 1.2, pitch * dt * 1.2);
+      };
+    }
+
+    function start(canvas, gl) {
+      const program = createProgram(gl);
+      const sphere = uploadMesh(gl, createSphere());
+      const orbit = uploadMesh(gl, createOrbit());
+      const planets = [
+        { radius: 2.35, size: 0.33, speed: 0.76, phase: 0.7, dark: [120, 42, 35], light: [225, 130, 78] },
+        { radius: 3.65, size: 0.49, speed: 0.44, phase: 2.35, dark: [28, 87, 170], light: [99, 188, 135] },
+        { radius: 5.25, size: 0.72, speed: 0.24, phase: 5.15, dark: [124, 78, 65], light: [236, 190, 130], banded: true },
+      ];
+      for (const planet of planets) planet.texture = createTexture(gl, planet);
+
+      const uniforms = {};
+      for (const name of ["model", "viewProjection", "eye", "size", "color", "lit", "map"]) {
+        uniforms[name] = gl.getUniformLocation(program, "u_" + name);
+      }
+      const state = { ...initialView, paused: false };
+      const updateCamera = setupControls(canvas, state);
+      const identity = modelMatrix(0, 0, 0);
+      let elapsed = 0;
+      let last = null;
+
+      gl.useProgram(program);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.uniform1i(uniforms.map, 0);
+      // I use depth testing so the closer objects cover the ones behind them.
+      gl.enable(gl.DEPTH_TEST);
+      gl.clearColor(0.035, 0.057, 0.122, 1);
+
+      function draw(timestamp) {
+        // I use delta time so the speed stays the same on different screens.
+        const dt = last === null ? 0 : Math.min((timestamp - last) / 1000, 0.05);
+        last = timestamp;
+        if (!state.paused) elapsed += dt;
+        updateCamera(dt);
+
+        // I update the canvas size so the scene fits the window.
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.round(canvas.clientWidth * dpr));
+        const h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        gl.viewport(0, 0, w, h);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+        const { eye, view } = cameraMatrix(state.yaw, state.pitch, state.distance);
+        gl.uniform3fv(uniforms.eye, eye);
+        gl.uniformMatrix4fv(uniforms.viewProjection, false, multiply(perspective(w / h), view));
+
+        gl.uniform1i(uniforms.lit, 0);
+        gl.uniformMatrix4fv(uniforms.model, false, identity);
+        gl.uniform3f(uniforms.color, 0.28, 0.35, 0.49);
+        gl.bindVertexArray(orbit.vao);
+        for (const planet of planets) {
+          gl.uniform1f(uniforms.size, planet.radius);
+          gl.drawArrays(gl.LINE_LOOP, 0, orbit.count);
+        }
+
+        gl.uniform3f(uniforms.color, 1, 0.74, 0.31);
+        gl.uniform1f(uniforms.size, 0.92);
+        gl.bindVertexArray(sphere.vao);
+        gl.drawElements(gl.TRIANGLES, sphere.count, gl.UNSIGNED_SHORT, 0);
+
+        // I use different speeds and distances to move the planets around the sun.
+        gl.uniform1i(uniforms.lit, 1);
+        for (const planet of planets) {
+          const angle = planet.phase + elapsed * planet.speed;
+          const model = modelMatrix(Math.cos(angle) * planet.radius, Math.sin(angle) * planet.radius, elapsed * 0.9);
+          gl.uniformMatrix4fv(uniforms.model, false, model);
+          gl.uniform1f(uniforms.size, planet.size);
+          gl.bindTexture(gl.TEXTURE_2D, planet.texture);
+          gl.drawElements(gl.TRIANGLES, sphere.count, gl.UNSIGNED_SHORT, 0);
+        }
+        requestAnimationFrame(draw);
+      }
+
+      requestAnimationFrame(draw);
+    }
+
+    const canvas = document.querySelector("canvas");
+    try {
+      const gl = canvas.getContext("webgl2");
+      if (!gl) throw new Error("WebGL2 is unavailable. Try a browser with WebGL2 support.");
+      start(canvas, gl);
+    } catch (error) {
+      const message = document.querySelector("#error");
+      message.textContent = error.message;
+      message.hidden = false;
+      console.error(error);
+    }
+  </script>
+</body>
+</html>
